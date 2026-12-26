@@ -203,8 +203,6 @@ type dataImporter struct {
 	// entry that saving the contact made from its Organization, Department, Job Title and
 	// Role: the EMPLOYMENT HISTORY row of that job fills it in instead of adding a second.
 	bareJob map[uint]bool
-	// noJob holds the contacts created by this import without any of those four fields.
-	noJob map[uint]bool
 	// contactsByName maps "Firstname Lastname" as the export writes it to contact IDs,
 	// for activities exported before the "Contact IDs" column existed.
 	contactsByName map[string][]uint
@@ -232,7 +230,6 @@ func ImportDataExport(db *gorm.DB, userID uint, parsed *ParsedDataExport, dryRun
 			contactIDs:     map[string]uint{},
 			matched:        map[uint]bool{},
 			bareJob:        map[uint]bool{},
-			noJob:          map[uint]bool{},
 			contactsByName: map[string][]uint{},
 		}
 		_, hasLifeEvents := parsed.sections[sectionLifeEvents]
@@ -519,7 +516,6 @@ func (imp *dataImporter) importContacts(s *exportSection) error {
 			id = contact.ID
 			count.Created++
 			imp.bareJob[id] = contact.Organization != "" || contact.Department != "" || contact.JobTitle != "" || contact.Role != ""
-			imp.noJob[id] = !imp.bareJob[id]
 			if len(dropped) > 0 {
 				imp.result.warn("Contact %q (row %d): invalid values were left out (%s)", contactLabel(row), n, strings.Join(dropped, ", "))
 			}
@@ -798,10 +794,8 @@ func (imp *dataImporter) addLifeEvent(contactID uint, in models.LifeEventInput, 
 // importEmploymentHistory adds the jobs of the contacts. Files from before this section
 // have only a contact's current job, in its own columns.
 func (imp *dataImporter) importEmploymentHistory(s *exportSection) error {
-	// The contacts that got a current job their own fields do not show: those that
-	// already existed, and new ones whose row in the file has no job (an export always
-	// has it). Their Organization, Department, Job Title and Role follow the job, as
-	// after adding it in the app.
+	// The contacts that got a current job: their Organization, Department, Job Title and
+	// Role follow their latest one, as after adding the job in the app.
 	var changed []uint
 	err := s.each(func(n int, row exportRow) error {
 		count := &imp.result.EmploymentHistory
@@ -847,10 +841,10 @@ func (imp *dataImporter) importEmploymentHistory(s *exportSection) error {
 			}
 		}
 		if imp.matched[contactID] {
-			// A job without a start date is the same job, whatever the file knows more
-			// about it: the one a contact's own fields stand for has none.
+			// A current job without a start date is the same job, whatever the file knows
+			// more about it: the one a contact's own fields stand for has none.
 			if slices.ContainsFunc(same, func(e models.EmploymentHistory) bool {
-				return e.StartDate == in.StartDate || e.StartDate == ""
+				return e.StartDate == in.StartDate || (e.StartDate == "" && in.EndDate == "")
 			}) {
 				count.Existing++
 				return nil
@@ -881,7 +875,7 @@ func (imp *dataImporter) importEmploymentHistory(s *exportSection) error {
 			return fmt.Errorf("create employment history: %w", err)
 		}
 		count.Created++
-		if (imp.matched[contactID] || imp.noJob[contactID]) && in.EndDate == "" && !slices.Contains(changed, contactID) {
+		if in.EndDate == "" && !slices.Contains(changed, contactID) {
 			changed = append(changed, contactID)
 		}
 		return nil
@@ -890,6 +884,22 @@ func (imp *dataImporter) importEmploymentHistory(s *exportSection) error {
 		return err
 	}
 	for _, contactID := range changed {
+		// A contact that shows that job already is left alone: in an export every one
+		// does, and saving it would lose when it was last changed.
+		var contact models.Contact
+		if err := imp.tx.Select("id", "organization", "department", "job_title", "role").
+			Where("user_id = ?", imp.userID).First(&contact, contactID).Error; err != nil {
+			return err
+		}
+		var open []models.EmploymentHistory
+		if err := imp.tx.Where("user_id = ? AND contact_id = ? AND end_date = ''", imp.userID, contactID).
+			Order("id").Find(&open).Error; err != nil {
+			return err
+		}
+		if job := models.MostRecentOpenEntry(open); job != nil && job.Organization == contact.Organization &&
+			job.Department == contact.Department && job.JobTitle == contact.JobTitle && job.Role == contact.Role {
+			continue
+		}
 		if err := RecomputeContactEmploymentScalars(imp.tx, imp.userID, contactID); err != nil {
 			return fmt.Errorf("update the current job of a contact: %w", err)
 		}

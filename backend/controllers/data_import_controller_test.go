@@ -776,13 +776,37 @@ func TestImportData_CurrentJobOfANewContactWithoutJobColumnsShowsOnTheContact(t 
 		"ID,Contact ID,Contact Name,Organization,Department,Job Title,Role,Start Date,End Date,Notes,Created At,Updated At",
 		"1,7,Ann Lee,Acme,,Engineer,,2021,,,,",
 	}, "\n") + "\n")
+	// Bo's row names an older job than the latest current one of his history. His ended
+	// job is here already, without the start date and notes the file has.
+	bo := models.Contact{UserID: user.ID, Firstname: "Bo", Lastname: "Ray"}
+	require.NoError(t, db.Create(&bo).Error)
+	require.NoError(t, db.Create(&models.EmploymentHistory{UserID: user.ID, ContactID: bo.ID, Organization: "Hooli", EndDate: "2021"}).Error)
+	second := []byte(strings.Join([]string{
+		"=== CONTACTS ===",
+		"ID,Firstname,Lastname,Organization",
+		"8,Cy,Day,Acme",
+		"9,Bo,Ray,",
+		"=== EMPLOYMENT HISTORY ===",
+		"ID,Contact ID,Contact Name,Organization,Department,Job Title,Role,Start Date,End Date,Notes,Created At,Updated At",
+		"1,8,Cy Day,Acme,,,,2020,,,,",
+		"2,8,Cy Day,Globex,,Director,,2025,,,,",
+		"3,9,Bo Ray,Hooli,,,,2018,2021,Summer job,,",
+	}, "\n") + "\n")
 
 	result := importCSV(t, db, user.ID, "/import", file)
 	assert.Equal(t, models.DataImportCount{Created: 1}, result.EmploymentHistory)
 	var ann models.Contact
-	require.NoError(t, db.Where("user_id = ?", user.ID).First(&ann).Error)
+	require.NoError(t, db.Where("user_id = ? AND firstname = ?", user.ID, "Ann").First(&ann).Error)
 	assert.Equal(t, []string{"Acme", "Engineer"}, []string{ann.Organization, ann.JobTitle})
 	var jobs int64
 	db.Model(&models.EmploymentHistory{}).Where("contact_id = ?", ann.ID).Count(&jobs)
 	assert.EqualValues(t, 1, jobs)
+
+	result = importCSV(t, db, user.ID, "/import", second)
+	assert.Equal(t, models.DataImportCount{Created: 3}, result.EmploymentHistory, "an ended job with a start date is not the one without")
+	var cy models.Contact
+	require.NoError(t, db.Where("user_id = ? AND firstname = ?", user.ID, "Cy").First(&cy).Error)
+	assert.Equal(t, []string{"Globex", "Director"}, []string{cy.Organization, cy.JobTitle})
+	db.Model(&models.EmploymentHistory{}).Where("contact_id = ?", cy.ID).Count(&jobs)
+	assert.EqualValues(t, 2, jobs)
 }
