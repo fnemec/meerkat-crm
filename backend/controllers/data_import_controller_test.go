@@ -764,3 +764,25 @@ func TestImportData_ReimportKeepsAGiftSharedWithAContactInTheTrash(t *testing.T)
 	assert.Equal(t, models.DataImportCount{Existing: 1}, result.EmploymentHistory)
 	assert.Empty(t, result.Warnings)
 }
+
+func TestImportData_CurrentJobOfANewContactWithoutJobColumnsShowsOnTheContact(t *testing.T) {
+	db := newTestDB(t)
+	user := newTestUser(t, db, "owner", false)
+	file := []byte(strings.Join([]string{
+		"=== CONTACTS ===",
+		"ID,Firstname,Lastname",
+		"7,Ann,Lee",
+		"=== EMPLOYMENT HISTORY ===",
+		"ID,Contact ID,Contact Name,Organization,Department,Job Title,Role,Start Date,End Date,Notes,Created At,Updated At",
+		"1,7,Ann Lee,Acme,,Engineer,,2021,,,,",
+	}, "\n") + "\n")
+
+	result := importCSV(t, db, user.ID, "/import", file)
+	assert.Equal(t, models.DataImportCount{Created: 1}, result.EmploymentHistory)
+	var ann models.Contact
+	require.NoError(t, db.Where("user_id = ?", user.ID).First(&ann).Error)
+	assert.Equal(t, []string{"Acme", "Engineer"}, []string{ann.Organization, ann.JobTitle})
+	var jobs int64
+	db.Model(&models.EmploymentHistory{}).Where("contact_id = ?", ann.ID).Count(&jobs)
+	assert.EqualValues(t, 1, jobs)
+}

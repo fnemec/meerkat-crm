@@ -32,8 +32,10 @@ export function hitPath(hit: SearchHit, term: string): string {
       return hit.item.contact_id ? `/contacts/${hit.item.contact_id}` : `/notes${filtered}`;
     case 'activities':
       return `/activities${filtered}`;
-    case 'gifts':
-      return `/contacts/${hit.item.contacts[0]?.id}`;
+    case 'gifts': {
+      const contact = hit.item.contacts[0];
+      return contact ? `/contacts/${contact.id}` : searchPath(term, 'gifts');
+    }
   }
 }
 

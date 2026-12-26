@@ -203,6 +203,8 @@ type dataImporter struct {
 	// entry that saving the contact made from its Organization, Department, Job Title and
 	// Role: the EMPLOYMENT HISTORY row of that job fills it in instead of adding a second.
 	bareJob map[uint]bool
+	// noJob holds the contacts created by this import without any of those four fields.
+	noJob map[uint]bool
 	// contactsByName maps "Firstname Lastname" as the export writes it to contact IDs,
 	// for activities exported before the "Contact IDs" column existed.
 	contactsByName map[string][]uint
@@ -230,6 +232,7 @@ func ImportDataExport(db *gorm.DB, userID uint, parsed *ParsedDataExport, dryRun
 			contactIDs:     map[string]uint{},
 			matched:        map[uint]bool{},
 			bareJob:        map[uint]bool{},
+			noJob:          map[uint]bool{},
 			contactsByName: map[string][]uint{},
 		}
 		_, hasLifeEvents := parsed.sections[sectionLifeEvents]
@@ -516,6 +519,7 @@ func (imp *dataImporter) importContacts(s *exportSection) error {
 			id = contact.ID
 			count.Created++
 			imp.bareJob[id] = contact.Organization != "" || contact.Department != "" || contact.JobTitle != "" || contact.Role != ""
+			imp.noJob[id] = !imp.bareJob[id]
 			if len(dropped) > 0 {
 				imp.result.warn("Contact %q (row %d): invalid values were left out (%s)", contactLabel(row), n, strings.Join(dropped, ", "))
 			}
@@ -794,8 +798,10 @@ func (imp *dataImporter) addLifeEvent(contactID uint, in models.LifeEventInput, 
 // importEmploymentHistory adds the jobs of the contacts. Files from before this section
 // have only a contact's current job, in its own columns.
 func (imp *dataImporter) importEmploymentHistory(s *exportSection) error {
-	// The contacts that already existed and got a current job: their Organization,
-	// Department, Job Title and Role follow it, as after adding the job in the app.
+	// The contacts that got a current job their own fields do not show: those that
+	// already existed, and new ones whose row in the file has no job (an export always
+	// has it). Their Organization, Department, Job Title and Role follow the job, as
+	// after adding it in the app.
 	var changed []uint
 	err := s.each(func(n int, row exportRow) error {
 		count := &imp.result.EmploymentHistory
@@ -830,11 +836,15 @@ func (imp *dataImporter) importEmploymentHistory(s *exportSection) error {
 		created, hasCreated := parseExportTime(row.get("Created At"))
 		updated, hasUpdated := parseExportTime(row.get("Updated At"))
 
+		// Only these contacts can already have the job: one that existed before, and a
+		// new one whose own fields made its current job.
 		var same []models.EmploymentHistory
-		if err := imp.tx.Where("user_id = ? AND contact_id = ? AND organization = ? AND department = ? AND job_title = ? AND role = ? AND end_date = ?",
-			imp.userID, contactID, in.Organization, in.Department, in.JobTitle, in.Role, in.EndDate).
-			Order("id").Find(&same).Error; err != nil {
-			return err
+		if imp.matched[contactID] || (in.EndDate == "" && imp.bareJob[contactID]) {
+			if err := imp.tx.Where("user_id = ? AND contact_id = ? AND organization = ? AND department = ? AND job_title = ? AND role = ? AND end_date = ?",
+				imp.userID, contactID, in.Organization, in.Department, in.JobTitle, in.Role, in.EndDate).
+				Order("id").Find(&same).Error; err != nil {
+				return err
+			}
 		}
 		if imp.matched[contactID] {
 			// A job without a start date is the same job, whatever the file knows more
@@ -871,7 +881,7 @@ func (imp *dataImporter) importEmploymentHistory(s *exportSection) error {
 			return fmt.Errorf("create employment history: %w", err)
 		}
 		count.Created++
-		if imp.matched[contactID] && in.EndDate == "" && !slices.Contains(changed, contactID) {
+		if (imp.matched[contactID] || imp.noJob[contactID]) && in.EndDate == "" && !slices.Contains(changed, contactID) {
 			changed = append(changed, contactID)
 		}
 		return nil
